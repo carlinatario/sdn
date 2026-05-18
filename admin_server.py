@@ -389,8 +389,12 @@ class AdminHandler(BaseHTTPRequestHandler):
             dst = int(body.get('dst_vlan', 0))
             allow = bool(body.get('allow', False))
             with pm._policy_lock:
-                if allow: pm.INTER_VLAN_POLICY[(src, dst)] = True
-                else: pm.INTER_VLAN_POLICY.pop((src, dst), None)
+                if allow:
+                    pm.INTER_VLAN_POLICY[(src, dst)] = True
+                    pm.INTER_VLAN_POLICY[(dst, src)] = True
+                else:
+                    pm.INTER_VLAN_POLICY.pop((src, dst), None)
+                    pm.INTER_VLAN_POLICY.pop((dst, src), None)
             modified = True
             self._send(200, 'application/json', b'{"ok":true}')
 

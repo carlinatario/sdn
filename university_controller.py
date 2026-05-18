@@ -10,7 +10,7 @@ from ryu.base import app_manager
 from ryu.controller import ofp_event
 from ryu.controller.handler import MAIN_DISPATCHER, CONFIG_DISPATCHER, set_ev_cls
 from ryu.ofproto import ofproto_v1_3
-from ryu.lib.packet import packet, ethernet, ipv4, tcp, udp, ether_types
+from ryu.lib.packet import packet, ethernet, ipv4, tcp, udp, ether_types, arp
 from ryu.topology import event as topo_event
 
 import policy_manager as pm
@@ -124,9 +124,14 @@ class UniversityController(app_manager.RyuApp):
         # 1. Identity & VLAN
         vlan_id = pm.get_port_vlan(dpid, in_port)
         ip_pkt = pkt.get_protocol(ipv4.ipv4)
+        arp_pkt = pkt.get_protocol(arp.arp)
 
         if vlan_id == 0 or vlan_id is None: # Trunk or Unknown
-            vlan_id = pm.get_vlan_from_ip(ip_pkt.src) if ip_pkt else None
+            if ip_pkt:
+                vlan_id = pm.get_vlan_from_ip(ip_pkt.src)
+            elif arp_pkt:
+                vlan_id = pm.get_vlan_from_ip(arp_pkt.src_ip)
+            
             if not vlan_id: return
 
         # 2. Learning
@@ -157,6 +162,11 @@ class UniversityController(app_manager.RyuApp):
         pm.update_stats('packets_fwd')
         if ip_pkt: pm.log_event('FWD', ip_pkt.src, ip_pkt.dst, "Routed", vlan=vlan_id)
 
+        # 4. Broadcast/Multicast handling
+        if eth_pkt.dst == 'ff:ff:ff:ff:ff:ff' or eth_pkt.dst.startswith('33:33'):
+            self._flood_in_vlan(vlan_id, dpid, in_port, msg.data)
+            return
+
         # 5. Routing Engine
         tcp_pkt, udp_pkt = pkt.get_protocol(tcp.tcp), pkt.get_protocol(udp.udp)
         known_port = self.mac_table.get(dpid, {}).get(vlan_id, {}).get(dst_mac)
@@ -180,6 +190,21 @@ class UniversityController(app_manager.RyuApp):
                 self._packet_out(dp, msg, in_port, actions)
 
     # ── Routing Helpers ──────────────────────────────────────────────────────
+
+    def _flood_in_vlan(self, vlan_id, src_dpid, src_port, data):
+        """Flood broadcast traffic to all access ports in the VLAN across the fabric."""
+        all_ports = pm.get_all_vlan_host_ports(vlan_id)
+        for dpid, port_no in all_ports:
+            # Avoid sending back to the originating access port
+            if dpid == src_dpid and port_no == src_port:
+                continue
+            dp = self.datapaths.get(dpid)
+            if dp:
+                actions = [dp.ofproto_parser.OFPActionOutput(port_no)]
+                out = dp.ofproto_parser.OFPPacketOut(
+                    datapath=dp, buffer_id=dp.ofproto.OFP_NO_BUFFER,
+                    in_port=dp.ofproto.OFPP_CONTROLLER, actions=actions, data=data)
+                dp.send_msg(out)
 
     def _find_mac_location(self, vlan_id, mac):
         for dpid, v_map in self.mac_table.items():

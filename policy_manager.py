@@ -69,10 +69,18 @@ BLOCKED_UDP_PORTS = {161, 162}
 
 # Inter-VLAN ACL (Mutable)
 INTER_VLAN_POLICY = {
-    (10, 20): True, (10, 30): True, (10, 40): True, (10, 50): True,
-    (10, 60): True, (10, 70): True, (10, 80): True, (20, 30): True,
-    (20, 50): True, (50, 20): True, (60, 10): True, (60, 70): True,
-    (60, 80): True, (20, 70): True,
+    (10, 20): True, (20, 10): True,
+    (10, 30): True, (30, 10): True,
+    (10, 40): True, (40, 10): True,
+    (10, 50): True, (50, 10): True,
+    (10, 60): True, (60, 10): True,
+    (10, 70): True, (70, 10): True,
+    (10, 80): True, (80, 10): True,
+    (20, 30): True, (30, 20): True,
+    (20, 50): True, (50, 20): True,
+    (60, 70): True, (70, 60): True,
+    (60, 80): True, (80, 60): True,
+    (20, 70): True, (70, 20): True,
 }
 
 # Event Logging
@@ -124,6 +132,15 @@ def get_vlan_host_ports(dpid, vlan_id, exclude_port=None):
     """Get all access ports for a specific VLAN on a switch."""
     return [p for p, v in PORT_VLAN.get(dpid, {}).items()
             if v == vlan_id and p != exclude_port]
+
+def get_all_vlan_host_ports(vlan_id):
+    """Get all access ports for a specific VLAN across the entire network."""
+    res = []
+    for dpid, ports in PORT_VLAN.items():
+        for port_no, v in ports.items():
+            if v == vlan_id:
+                res.append((dpid, port_no))
+    return res
 
 def check_acl(src_vlan, dst_vlan, tcp_pkt, udp_pkt):
     """Thread-safe check of ACL and Firewall policies. Returns (allowed, reason)."""
