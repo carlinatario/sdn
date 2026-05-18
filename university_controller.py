@@ -76,6 +76,11 @@ class UniversityController(app_manager.RyuApp):
     @set_ev_cls(topo_event.EventLinkAdd)
     def on_link_add(self, ev):
         src, dst = ev.link.src, ev.link.dst
+        # ALERT: Link recovery detection
+        msg = f"Link Up: {src.dpid & 0xFF} <-> {dst.dpid & 0xFF}"
+        pm.log_event('ALERT', None, None, msg)
+        self.logger.info(f"[ALERT] {msg}")
+
         self.topo.add_edge(src.dpid, dst.dpid, port=src.port_no)
         self.topo.add_edge(dst.dpid, src.dpid, port=dst.port_no)
 
@@ -153,9 +158,10 @@ class UniversityController(app_manager.RyuApp):
         if ip_pkt: pm.log_event('FWD', ip_pkt.src, ip_pkt.dst, "Routed", vlan=vlan_id)
 
         # 5. Routing Engine
+        tcp_pkt, udp_pkt = pkt.get_protocol(tcp.tcp), pkt.get_protocol(udp.udp)
         known_port = self.mac_table.get(dpid, {}).get(vlan_id, {}).get(dst_mac)
         if known_port:
-            self._install_and_out(dp, msg, in_port, known_port, src_mac, dst_mac, ip_pkt, vlan_id, flow_priority)
+            self._install_and_out(dp, msg, in_port, known_port, src_mac, dst_mac, ip_pkt, vlan_id, flow_priority, tcp_pkt, udp_pkt)
         else:
             # Check other switches for MAC
             target_dpid = self._find_mac_location(vlan_id, dst_mac)
@@ -163,7 +169,7 @@ class UniversityController(app_manager.RyuApp):
                 path = self._shortest_path(dpid, target_dpid)
                 if path and len(path) > 1:
                     out_port = self.topo.get_edge_data(dpid, path[1])['port']
-                    self._install_path_flows(path, src_mac, dst_mac, vlan_id, ip_pkt, flow_priority)
+                    self._install_path_flows(path, src_mac, dst_mac, vlan_id, ip_pkt, flow_priority, tcp_pkt, udp_pkt)
                     self._packet_out(dp, msg, in_port, [dp.ofproto_parser.OFPActionOutput(out_port)])
                     return
             
@@ -180,7 +186,7 @@ class UniversityController(app_manager.RyuApp):
             if mac in v_map.get(vlan_id, {}): return dpid
         return None
 
-    def _install_path_flows(self, path, src_mac, dst_mac, vlan_id, ip_pkt, priority):
+    def _install_path_flows(self, path, src_mac, dst_mac, vlan_id, ip_pkt, priority, tcp_pkt=None, udp_pkt=None):
         for i, dpid in enumerate(path):
             dp = self.datapaths.get(dpid)
             if not dp: continue
@@ -191,20 +197,28 @@ class UniversityController(app_manager.RyuApp):
                 out_port = self.topo.get_edge_data(dpid, path[i+1])['port']
             
             if out_port:
-                match = self._build_match(dp, src_mac, dst_mac, ip_pkt)
+                match = self._build_match(dp, src_mac, dst_mac, ip_pkt, tcp_pkt, udp_pkt)
                 self._add_flow(dp, priority, match, [dp.ofproto_parser.OFPActionOutput(out_port)], idle_timeout=60)
         pm.update_stats('flows_installed')
 
-    def _install_and_out(self, dp, msg, in_p, out_p, smac, dmac, ip, vid, prio):
-        match = self._build_match(dp, smac, dmac, ip)
+    def _install_and_out(self, dp, msg, in_p, out_p, smac, dmac, ip, vid, prio, tcp_p=None, udp_p=None):
+        match = self._build_match(dp, smac, dmac, ip, tcp_p, udp_p)
         self._add_flow(dp, prio, match, [dp.ofproto_parser.OFPActionOutput(out_p)], idle_timeout=60)
         self._packet_out(dp, msg, in_p, [dp.ofproto_parser.OFPActionOutput(out_p)])
         pm.update_stats('flows_installed')
 
-    def _build_match(self, dp, smac, dmac, ip):
+    def _build_match(self, dp, smac, dmac, ip, tcp_pkt=None, udp_pkt=None):
         parser = dp.ofproto_parser
         if ip:
-            return parser.OFPMatch(eth_type=ether_types.ETH_TYPE_IP, eth_src=smac, eth_dst=dmac, ipv4_src=ip.src, ipv4_dst=ip.dst)
+            if tcp_pkt:
+                return parser.OFPMatch(eth_type=ether_types.ETH_TYPE_IP, eth_src=smac, eth_dst=dmac,
+                                        ipv4_src=ip.src, ipv4_dst=ip.dst, ip_proto=6, tcp_dst=tcp_pkt.dst_port)
+            if udp_pkt:
+                return parser.OFPMatch(eth_type=ether_types.ETH_TYPE_IP, eth_src=smac, eth_dst=dmac,
+                                        ipv4_src=ip.src, ipv4_dst=ip.dst, ip_proto=17, udp_dst=udp_pkt.dst_port)
+            # For other IP protocols (e.g. ICMP), match on the specific protocol
+            return parser.OFPMatch(eth_type=ether_types.ETH_TYPE_IP, eth_src=smac, eth_dst=dmac,
+                                    ipv4_src=ip.src, ipv4_dst=ip.dst, ip_proto=ip.proto)
         return parser.OFPMatch(eth_src=smac, eth_dst=dmac)
 
     def _add_flow(self, dp, priority, match, actions, idle_timeout=0):
