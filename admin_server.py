@@ -111,6 +111,7 @@ select:focus,input:focus{border-color:var(--accent);}
 .cell-allow{background:rgba(34,197,94,.15);color:var(--green);cursor:pointer;font-weight:700;}
 .cell-block{background:rgba(239,68,68,.1);color:rgba(239,68,68,.5);cursor:pointer;}
 .cell-self{background:var(--panel2);color:var(--muted);cursor:default;}
+.cell-label{display:block;font-size:.62rem;letter-spacing:.08em;}
 
 .qos-row{display:flex;align-items:center;gap:14px;margin-bottom:14px;}
 .qos-label{width:140px;font-size:.8rem;flex-shrink:0;}
@@ -124,11 +125,15 @@ input[type=range]{flex:1;accent-color:var(--accent);cursor:pointer;}
 .log-action-fwd  {color:var(--accent);}
 .log-action-alert{color:#fff;background:var(--red);padding:2px 6px;border-radius:4px;font-weight:700;}
 .row-alert{background:rgba(239,68,68,.08);}
+.error-bar{display:none;margin-bottom:12px;padding:9px 12px;border:1px solid rgba(239,68,68,.35);
+           background:rgba(239,68,68,.10);color:var(--red);border-radius:6px;font-size:.78rem;}
+.error-bar.show{display:block;}
 
 #toast{position:fixed;bottom:24px;right:24px;background:var(--panel);
        border:1px solid var(--green);border-radius:8px;padding:12px 18px;
        font-size:.82rem;color:var(--green);opacity:0;transition:opacity .3s;
        z-index:999;pointer-events:none;}
+#toast.alert{border-color:var(--red);color:var(--red);}
 #toast.show{opacity:1;}
 </style>
 </head>
@@ -154,6 +159,7 @@ input[type=range]{flex:1;accent-color:var(--accent);cursor:pointer;}
   </nav>
 
   <main>
+    <div id="ui-error" class="error-bar"></div>
     <div class="page active" id="page-dashboard">
       <h2>Network Dashboard</h2>
       <p class="page-sub">Live overview of campus network activity</p>
@@ -186,7 +192,7 @@ input[type=range]{flex:1;accent-color:var(--accent);cursor:pointer;}
 
     <div class="page" id="page-acl">
       <h2>Inter-VLAN Access Control</h2>
-      <p class="page-sub">Manage connectivity between subnets. Changes are applied <b>immediately</b>.</p>
+      <p class="page-sub">Manage bidirectional subnet connectivity. Click a cell to allow or block both directions immediately.</p>
       <div class="card"><div class="card-title">ACL Matrix (Click to toggle)</div><div class="matrix-wrap"><table class="matrix" id="acl-matrix"></table></div></div>
     </div>
 
@@ -214,6 +220,14 @@ const VLANS = [
 ];
 
 let state = { stats: {}, switches: [], blocked_tcp: [], blocked_udp: [], acl: {}, qos: {}, log: [] };
+let lastAlertKey = null;
+let alertPollReady = false;
+
+function setUiError(msg=''){
+  const el=document.getElementById('ui-error');
+  el.textContent=msg;
+  el.classList.toggle('show', !!msg);
+}
 
 function showPage(name){
   document.querySelectorAll('.page').forEach(p=>p.classList.remove('active'));
@@ -223,14 +237,33 @@ function showPage(name){
   poll();
 }
 
-function toast(msg){
-  const t=document.getElementById('toast'); t.textContent=msg; t.classList.add('show');
+function toast(msg, kind='ok'){
+  const t=document.getElementById('toast');
+  t.textContent=msg;
+  t.className = kind === 'alert' ? 'alert show' : 'show';
   setTimeout(()=>t.classList.remove('show'),2500);
+}
+
+function notifyNewAlert(log){
+  const alert = (log||[]).find(e=>e.action==='ALERT');
+  if(!alert) return;
+  const key = alert.time + '|' + alert.reason;
+  if(!alertPollReady){
+    lastAlertKey = key;
+    alertPollReady = true;
+    return;
+  }
+  if(key !== lastAlertKey){
+    lastAlertKey = key;
+    toast('ALERT: ' + alert.reason, 'alert');
+  }
 }
 
 async function api(path, body=null){
   const opts = body ? {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)} : {};
-  return fetch(path, opts).then(r=>r.json());
+  const res = await fetch(path, opts);
+  if(!res.ok) throw new Error(path + ' failed with HTTP ' + res.status);
+  return res.json();
 }
 
 async function addFwRule(){
@@ -247,8 +280,19 @@ async function removeFwRule(proto, port){
 
 async function toggleAcl(src, dst){
   const key=src+','+dst, allow=!state.acl[key];
-  const r = await api('/api/acl/set', {src_vlan:src, dst_vlan:dst, allow});
-  if(r.ok){ toast('ACL Update applied immediately'); poll(); }
+  try{
+    const r = await api('/api/acl/set', {src_vlan:src, dst_vlan:dst, allow});
+    if(r.ok){
+      state.acl[src+','+dst] = allow;
+      state.acl[dst+','+src] = allow;
+      toast('ACL '+src+' <-> '+dst+' '+(allow?'allowed':'blocked'));
+      renderAclMatrix();
+      poll();
+    }
+  }catch(e){
+    setUiError(e.message);
+    toast('ACL update failed', 'alert');
+  }
 }
 
 async function saveQos(){
@@ -258,12 +302,15 @@ async function saveQos(){
 
 function renderDashboard(){
   const s = state.stats;
+  const loggedDrops = (state.log||[]).filter(e=>e.action==='DROP').length;
+  const dropCount = Math.max(s.packets_drop||0, loggedDrops);
   ['pktin','pkfwd','pkdrop','flows'].forEach(k=>{
     const map={pktin:'packets_in',pkfwd:'packets_fwd',pkdrop:'packets_drop',flows:'flows_installed'};
-    document.getElementById('s-'+k).textContent=(s[map[k]]||0).toLocaleString();
+    const val = k === 'pkdrop' ? dropCount : (s[map[k]]||0);
+    document.getElementById('s-'+k).textContent=val.toLocaleString();
   });
   document.getElementById('h-pktin').textContent=(s.packets_in||0).toLocaleString();
-  document.getElementById('h-pkdrop').textContent=(s.packets_drop||0).toLocaleString();
+  document.getElementById('h-pkdrop').textContent=dropCount.toLocaleString();
   document.getElementById('h-flows').textContent=(s.flows_installed||0).toLocaleString();
 
   const swt = document.getElementById('switch-table');
@@ -289,7 +336,7 @@ function renderAclMatrix(){
       if(sv.id===dv.id) html += `<td class="cell-self">-</td>`;
       else {
         const allowed = !!state.acl[sv.id+','+dv.id];
-        html += `<td class="${allowed?'cell-allow':'cell-block'}" onclick="toggleAcl(${sv.id},${dv.id})">${allowed?'[OK]':'[X]'}</td>`;
+        html += `<td class="${allowed?'cell-allow':'cell-block'}" onclick="toggleAcl(${sv.id},${dv.id})"><span class="cell-label">${allowed?'ALLOW':'BLOCK'}</span></td>`;
       }
     });
     html += '</tr>';
@@ -314,10 +361,12 @@ function renderLog(){
 async function poll(){
   try{
     const data = await api('/api/state');
+    setUiError('');
     state.stats = data.stats; state.switches = data.switches;
     state.blocked_tcp = data.blocked_tcp; state.blocked_udp = data.blocked_udp;
     state.acl = {}; (data.acl||[]).forEach(([s,d])=>{ state.acl[s+','+d]=true; });
     state.qos = data.qos; state.log = data.log;
+    notifyNewAlert(data.log);
 
     renderDashboard();
     const active = document.querySelector('.page.active')?.id?.replace('page-','');
@@ -325,7 +374,9 @@ async function poll(){
     if(active==='acl') renderAclMatrix();
     if(active==='qos') renderQosSliders();
     if(active==='log') renderLog();
-  }catch(e){}
+  }catch(e){
+    setUiError('Admin UI cannot load controller state: '+e.message);
+  }
 }
 
 poll(); setInterval(poll, 3000);

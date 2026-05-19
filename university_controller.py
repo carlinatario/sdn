@@ -25,6 +25,7 @@ class UniversityController(app_manager.RyuApp):
         self.topo      = nx.DiGraph()
         self.mac_table = {}     # dpid -> vlan_id -> mac -> port
         self.arp_table = {}     # ip -> mac
+        self.pending_packets = {}  # dst_ip -> packets waiting for ARP resolution
         self.datapaths = {}     # dpid -> datapath
 
         # Start the professional admin server
@@ -67,6 +68,23 @@ class UniversityController(app_manager.RyuApp):
         actions = [parser.OFPActionOutput(ofproto.OFPP_CONTROLLER,
                                            ofproto.OFPCML_NO_BUFFER)]
         self._add_flow(dp, priority=0, match=match, actions=actions)
+
+    @set_ev_cls(ofp_event.EventOFPPortStatus, MAIN_DISPATCHER)
+    def port_status_handler(self, ev):
+        msg = ev.msg
+        dp = msg.datapath
+        ofproto = dp.ofproto
+        desc = msg.desc
+
+        if msg.reason != ofproto.OFPPR_MODIFY:
+            return
+
+        link_down = bool(desc.state & ofproto.OFPPS_LINK_DOWN)
+        state = "Down" if link_down else "Up"
+        msg_text = f"Port {state}: s{dp.id & 0xFF}-eth{desc.port_no}"
+        pm.log_event('ALERT', None, None, msg_text)
+        self.logger.warning(f"[ALERT] {msg_text}")
+        self.refresh_network_flows()
 
     # -- Topology Discovery & Dynamic Routing ----------------------------------
 
@@ -146,8 +164,10 @@ class UniversityController(app_manager.RyuApp):
         # ARP Table learning
         if ip_pkt:
             self.arp_table[ip_pkt.src] = src_mac
+            self._release_pending_packets(ip_pkt.src)
         elif arp_pkt:
             self.arp_table[arp_pkt.src_ip] = src_mac
+            self._release_pending_packets(arp_pkt.src_ip)
 
         # 3. Proxy ARP for Gateway
         if arp_pkt and arp_pkt.opcode == arp.ARP_REQUEST:
@@ -199,6 +219,7 @@ class UniversityController(app_manager.RyuApp):
                 pm.log_event('ROUTE', ip_pkt.src, ip_pkt.dst, f"V{vlan_id}->V{dst_vlan}", vlan=vlan_id)
             else:
                 # We don't know the destination MAC, we must ARP in target VLAN
+                self._queue_pending_packet(ip_pkt.dst, dpid, in_port, msg.data)
                 self._send_arp_request(dst_vlan, ip_pkt.dst)
                 return
 
@@ -246,6 +267,69 @@ class UniversityController(app_manager.RyuApp):
         pkt.add_protocol(arp.arp(opcode=arp.ARP_REQUEST, src_mac=self.GW_MAC, src_ip=f"10.0.{vlan_id}.1", dst_mac='00:00:00:00:00:00', dst_ip=target_ip))
         pkt.serialize()
         self._flood_in_vlan(vlan_id, -1, -1, pkt.data)
+
+    def _queue_pending_packet(self, dst_ip, dpid, in_port, data):
+        pending = self.pending_packets.setdefault(dst_ip, [])
+        if len(pending) < 8:
+            pending.append({"dpid": dpid, "in_port": in_port, "data": data})
+
+    def _release_pending_packets(self, dst_ip):
+        pending = self.pending_packets.pop(dst_ip, [])
+        for item in pending:
+            self._forward_pending_routed_packet(item["dpid"], item["in_port"], item["data"])
+
+    def _forward_pending_routed_packet(self, src_dpid, in_port, data):
+        pkt = packet.Packet(data)
+        eth_pkt = pkt.get_protocol(ethernet.ethernet)
+        ip_pkt = pkt.get_protocol(ipv4.ipv4)
+        if not eth_pkt or not ip_pkt:
+            return
+
+        src_vlan = pm.get_vlan_from_ip(ip_pkt.src)
+        dst_vlan = pm.get_vlan_from_ip(ip_pkt.dst)
+        dst_mac = self.arp_table.get(ip_pkt.dst)
+        dp = self.datapaths.get(src_dpid)
+        if not src_vlan or not dst_vlan or not dst_mac or not dp:
+            return
+
+        target_dpid = self._find_mac_location(dst_vlan, dst_mac)
+        if not target_dpid:
+            return
+
+        tcp_pkt = pkt.get_protocol(tcp.tcp)
+        udp_pkt = pkt.get_protocol(udp.udp)
+        allowed, reason = pm.check_acl(src_vlan, dst_vlan, tcp_pkt, udp_pkt)
+        if not allowed:
+            pm.log_event('DROP', ip_pkt.src, ip_pkt.dst, reason, vlan=src_vlan)
+            pm.update_stats('packets_drop')
+            return
+
+        priority = pm.get_vlan_priority(src_vlan)
+        if src_dpid == target_dpid:
+            out_port = self.mac_table.get(target_dpid, {}).get(dst_vlan, {}).get(dst_mac)
+            if out_port:
+                actions = [
+                    dp.ofproto_parser.OFPActionSetField(eth_src=self.GW_MAC),
+                    dp.ofproto_parser.OFPActionSetField(eth_dst=dst_mac),
+                    dp.ofproto_parser.OFPActionOutput(out_port)
+                ]
+                self._add_flow(dp, priority, self._build_match(dp, eth_pkt.src, self.GW_MAC, ip_pkt, tcp_pkt, udp_pkt), actions, idle_timeout=60)
+                self._send_packet_data(dp, in_port, data, actions)
+            return
+
+        path = self._shortest_path(src_dpid, target_dpid)
+        if not path or len(path) <= 1:
+            return
+
+        out_port = self.topo.get_edge_data(src_dpid, path[1])['port']
+        self._install_path_flows(path, eth_pkt.src, dst_mac, dst_vlan, ip_pkt, priority, tcp_pkt, udp_pkt, True)
+        actions = [
+            dp.ofproto_parser.OFPActionSetField(eth_src=self.GW_MAC),
+            dp.ofproto_parser.OFPActionSetField(eth_dst=dst_mac),
+            dp.ofproto_parser.OFPActionOutput(out_port)
+        ]
+        self._send_packet_data(dp, in_port, data, actions)
+        pm.log_event('ROUTE', ip_pkt.src, ip_pkt.dst, f"Resolved V{src_vlan}->V{dst_vlan}", vlan=src_vlan)
 
     def _flood_in_vlan(self, vlan_id, src_dpid, src_port, data):
         """Flood broadcast traffic to all access ports in the VLAN across the fabric."""
@@ -317,4 +401,9 @@ class UniversityController(app_manager.RyuApp):
     def _packet_out(self, dp, msg, in_port, actions):
         ofproto, parser = dp.ofproto, dp.ofproto_parser
         out = parser.OFPPacketOut(datapath=dp, buffer_id=ofproto.OFP_NO_BUFFER, in_port=in_port, actions=actions, data=msg.data)
+        dp.send_msg(out)
+
+    def _send_packet_data(self, dp, in_port, data, actions):
+        ofproto, parser = dp.ofproto, dp.ofproto_parser
+        out = parser.OFPPacketOut(datapath=dp, buffer_id=ofproto.OFP_NO_BUFFER, in_port=in_port, actions=actions, data=data)
         dp.send_msg(out)
