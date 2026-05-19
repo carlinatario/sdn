@@ -2,9 +2,9 @@ import threading
 import datetime
 from collections import deque
 
-# ═══════════════════════════════════════════════════════════════════════════════
+# ==============================================================================
 #  GLOBAL POLICY STATE
-# ═══════════════════════════════════════════════════════════════════════════════
+# ==============================================================================
 
 _policy_lock = threading.Lock()
 
@@ -97,9 +97,9 @@ STATS = {
 _stats_lock = threading.Lock()
 
 
-# ═══════════════════════════════════════════════════════════════════════════════
+# ==============================================================================
 #  HELPERS
-# ═══════════════════════════════════════════════════════════════════════════════
+# ==============================================================================
 
 def log_event(action, src_ip, dst_ip, reason, vlan=None):
     """Log an event to the internal ring buffer."""
@@ -165,9 +165,9 @@ def check_acl(src_vlan, dst_vlan, tcp_pkt, udp_pkt):
         return True, "Same VLAN"
 
     if policy.get((src_vlan, dst_vlan), False):
-        return True, f"ACL allow {src_vlan}→{dst_vlan}"
+        return True, f"ACL allow {src_vlan}->{dst_vlan}"
 
-    return False, f"ACL block {src_vlan}→{dst_vlan}"
+    return False, f"ACL block {src_vlan}->{dst_vlan}"
 
 def get_vlan_priority(vlan_id):
     """Thread-safe read of VLAN priority."""

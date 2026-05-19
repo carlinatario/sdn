@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-University Campus SDN Controller — Ryu (OpenFlow 1.3)
+University Campus SDN Controller - Ryu (OpenFlow 1.3)
 =======================================================
 Professional Refactored Version
 """
@@ -18,12 +18,14 @@ import admin_server
 
 class UniversityController(app_manager.RyuApp):
     OFP_VERSIONS = [ofproto_v1_3.OFP_VERSION]
+    GW_MAC = '00:00:00:00:00:fe'
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.topo      = nx.DiGraph()
-        self.mac_table = {}     # dpid → vlan_id → mac → port
-        self.datapaths = {}     # dpid → datapath
+        self.mac_table = {}     # dpid -> vlan_id -> mac -> port
+        self.arp_table = {}     # ip -> mac
+        self.datapaths = {}     # dpid -> datapath
 
         # Start the professional admin server
         admin_server.start_admin_server(self, port=8080)
@@ -50,7 +52,7 @@ class UniversityController(app_manager.RyuApp):
             table_id=ofproto.OFPTT_ALL, match=parser.OFPMatch())
         dp.send_msg(mod)
 
-    # ── OpenFlow Events ───────────────────────────────────────────────────────
+    # -- OpenFlow Events -------------------------------------------------------
 
     @set_ev_cls(ofp_event.EventOFPSwitchFeatures, CONFIG_DISPATCHER)
     def switch_features_handler(self, ev):
@@ -66,7 +68,7 @@ class UniversityController(app_manager.RyuApp):
                                            ofproto.OFPCML_NO_BUFFER)]
         self._add_flow(dp, priority=0, match=match, actions=actions)
 
-    # ── Topology Discovery & Dynamic Routing ──────────────────────────────────
+    # -- Topology Discovery & Dynamic Routing ----------------------------------
 
     @set_ev_cls(topo_event.EventSwitchEnter)
     def on_switch_enter(self, ev):
@@ -83,6 +85,9 @@ class UniversityController(app_manager.RyuApp):
 
         self.topo.add_edge(src.dpid, dst.dpid, port=src.port_no)
         self.topo.add_edge(dst.dpid, src.dpid, port=dst.port_no)
+        
+        # Trigger rerouting to use the restored link
+        self.refresh_network_flows()
 
     @set_ev_cls(topo_event.EventLinkDelete)
     def on_link_delete(self, ev):
@@ -107,7 +112,7 @@ class UniversityController(app_manager.RyuApp):
         except (nx.NetworkXNoPath, nx.NodeNotFound):
             return None
 
-    # ── Packet Handling Logic ────────────────────────────────────────────────
+    # -- Packet Handling Logic ------------------------------------------------
 
     @set_ev_cls(ofp_event.EventOFPPacketIn, MAIN_DISPATCHER)
     def packet_in_handler(self, ev):
@@ -137,8 +142,21 @@ class UniversityController(app_manager.RyuApp):
         # 2. Learning
         src_mac, dst_mac = eth_pkt.src, eth_pkt.dst
         self.mac_table.setdefault(dpid, {}).setdefault(vlan_id, {})[src_mac] = in_port
+        
+        # ARP Table learning
+        if ip_pkt:
+            self.arp_table[ip_pkt.src] = src_mac
+        elif arp_pkt:
+            self.arp_table[arp_pkt.src_ip] = src_mac
 
-        # 3. Policy & Security Checks
+        # 3. Proxy ARP for Gateway
+        if arp_pkt and arp_pkt.opcode == arp.ARP_REQUEST:
+            if arp_pkt.dst_ip.endswith('.1'): # Virtual Gateway IP
+                self._handle_gateway_arp(dp, in_port, eth_pkt, arp_pkt)
+                return
+
+        # 4. Policy & Security Checks
+        dst_vlan = vlan_id
         if ip_pkt:
             src_vlan = pm.get_vlan_from_ip(ip_pkt.src)
             dst_vlan = pm.get_vlan_from_ip(ip_pkt.dst)
@@ -157,53 +175,87 @@ class UniversityController(app_manager.RyuApp):
                 pm.update_stats('packets_drop')
                 return
 
-        # 4. QoS & Forwarding
+        # 5. QoS & Forwarding
         flow_priority = pm.get_vlan_priority(vlan_id)
         pm.update_stats('packets_fwd')
-        if ip_pkt: pm.log_event('FWD', ip_pkt.src, ip_pkt.dst, "Routed", vlan=vlan_id)
 
-        # 4. Broadcast/Multicast handling
+        # 6. Broadcast/Multicast handling
         if eth_pkt.dst == 'ff:ff:ff:ff:ff:ff' or eth_pkt.dst.startswith('33:33'):
+            if arp_pkt:
+                pm.log_event('FLOOD', arp_pkt.src_ip, arp_pkt.dst_ip, f"ARP Broadcast in V{vlan_id}", vlan=vlan_id)
             self._flood_in_vlan(vlan_id, dpid, in_port, msg.data)
             return
 
-        # 5. Routing Engine
+        # 7. Routing Engine (Use dst_vlan for lookup)
         tcp_pkt, udp_pkt = pkt.get_protocol(tcp.tcp), pkt.get_protocol(udp.udp)
-        known_port = self.mac_table.get(dpid, {}).get(vlan_id, {}).get(dst_mac)
+        
+        # L3 Routing Logic: If destined for Gateway, rewrite MAC to target host
+        is_routed = False
+        if dst_mac == self.GW_MAC and ip_pkt:
+            real_dst_mac = self.arp_table.get(ip_pkt.dst)
+            if real_dst_mac:
+                dst_mac = real_dst_mac
+                is_routed = True
+                pm.log_event('ROUTE', ip_pkt.src, ip_pkt.dst, f"V{vlan_id}->V{dst_vlan}", vlan=vlan_id)
+            else:
+                # We don't know the destination MAC, we must ARP in target VLAN
+                self._send_arp_request(dst_vlan, ip_pkt.dst)
+                return
+
+        known_port = self.mac_table.get(dpid, {}).get(dst_vlan, {}).get(dst_mac)
         if known_port:
-            self._install_and_out(dp, msg, in_port, known_port, src_mac, dst_mac, ip_pkt, vlan_id, flow_priority, tcp_pkt, udp_pkt)
+            self._install_and_out(dp, msg, in_port, known_port, src_mac, dst_mac, ip_pkt, vlan_id, flow_priority, tcp_pkt, udp_pkt, is_routed)
         else:
-            # Check other switches for MAC
-            target_dpid = self._find_mac_location(vlan_id, dst_mac)
+            # Check other switches for MAC in the target VLAN
+            target_dpid = self._find_mac_location(dst_vlan, dst_mac)
             if target_dpid:
                 path = self._shortest_path(dpid, target_dpid)
                 if path and len(path) > 1:
                     out_port = self.topo.get_edge_data(dpid, path[1])['port']
-                    self._install_path_flows(path, src_mac, dst_mac, vlan_id, ip_pkt, flow_priority, tcp_pkt, udp_pkt)
-                    self._packet_out(dp, msg, in_port, [dp.ofproto_parser.OFPActionOutput(out_port)])
+                    self._install_path_flows(path, src_mac, dst_mac, dst_vlan, ip_pkt, flow_priority, tcp_pkt, udp_pkt, is_routed)
+                    
+                    actions = [dp.ofproto_parser.OFPActionOutput(out_port)]
+                    if is_routed:
+                        actions = [
+                            dp.ofproto_parser.OFPActionSetField(eth_src=self.GW_MAC),
+                            dp.ofproto_parser.OFPActionSetField(eth_dst=dst_mac),
+                            dp.ofproto_parser.OFPActionOutput(out_port)
+                        ]
+                    self._packet_out(dp, msg, in_port, actions)
                     return
             
-            # Flood in VLAN
-            out_ports = pm.get_vlan_host_ports(dpid, vlan_id, exclude_port=in_port)
-            if out_ports:
-                actions = [dp.ofproto_parser.OFPActionOutput(p) for p in out_ports]
-                self._packet_out(dp, msg, in_port, actions)
+            # Flood in target VLAN
+            self._flood_in_vlan(dst_vlan, dpid, in_port, msg.data)
 
-    # ── Routing Helpers ──────────────────────────────────────────────────────
+    # -- Routing Helpers ------------------------------------------------------
+
+    def _handle_gateway_arp(self, dp, port, eth, arp_p):
+        """Reply to ARP requests for the virtual gateway."""
+        pkt = packet.Packet()
+        pkt.add_protocol(ethernet.ethernet(ethertype=eth.ethertype, dst=eth.src, src=self.GW_MAC))
+        pkt.add_protocol(arp.arp(opcode=arp.ARP_REPLY, src_mac=self.GW_MAC, src_ip=arp_p.dst_ip, dst_mac=arp_p.src_mac, dst_ip=arp_p.src_ip))
+        pkt.serialize()
+        actions = [dp.ofproto_parser.OFPActionOutput(port)]
+        out = dp.ofproto_parser.OFPPacketOut(datapath=dp, buffer_id=dp.ofproto.OFP_NO_BUFFER, in_port=dp.ofproto.OFPP_ANY, actions=actions, data=pkt.data)
+        dp.send_msg(out)
+
+    def _send_arp_request(self, vlan_id, target_ip):
+        """Broadcast an ARP request in a specific VLAN to find a host's MAC."""
+        pkt = packet.Packet()
+        pkt.add_protocol(ethernet.ethernet(ethertype=ether_types.ETH_TYPE_ARP, dst='ff:ff:ff:ff:ff:ff', src=self.GW_MAC))
+        pkt.add_protocol(arp.arp(opcode=arp.ARP_REQUEST, src_mac=self.GW_MAC, src_ip=f"10.0.{vlan_id}.1", dst_mac='00:00:00:00:00:00', dst_ip=target_ip))
+        pkt.serialize()
+        self._flood_in_vlan(vlan_id, -1, -1, pkt.data)
 
     def _flood_in_vlan(self, vlan_id, src_dpid, src_port, data):
         """Flood broadcast traffic to all access ports in the VLAN across the fabric."""
         all_ports = pm.get_all_vlan_host_ports(vlan_id)
         for dpid, port_no in all_ports:
-            # Avoid sending back to the originating access port
-            if dpid == src_dpid and port_no == src_port:
-                continue
+            if dpid == src_dpid and port_no == src_port: continue
             dp = self.datapaths.get(dpid)
             if dp:
                 actions = [dp.ofproto_parser.OFPActionOutput(port_no)]
-                out = dp.ofproto_parser.OFPPacketOut(
-                    datapath=dp, buffer_id=dp.ofproto.OFP_NO_BUFFER,
-                    in_port=dp.ofproto.OFPP_CONTROLLER, actions=actions, data=data)
+                out = dp.ofproto_parser.OFPPacketOut(datapath=dp, buffer_id=dp.ofproto.OFP_NO_BUFFER, in_port=dp.ofproto.OFPP_CONTROLLER, actions=actions, data=data)
                 dp.send_msg(out)
 
     def _find_mac_location(self, vlan_id, mac):
@@ -211,7 +263,7 @@ class UniversityController(app_manager.RyuApp):
             if mac in v_map.get(vlan_id, {}): return dpid
         return None
 
-    def _install_path_flows(self, path, src_mac, dst_mac, vlan_id, ip_pkt, priority, tcp_pkt=None, udp_pkt=None):
+    def _install_path_flows(self, path, src_mac, dst_mac, vlan_id, ip_pkt, priority, tcp_pkt=None, udp_pkt=None, is_routed=False):
         for i, dpid in enumerate(path):
             dp = self.datapaths.get(dpid)
             if not dp: continue
@@ -222,28 +274,38 @@ class UniversityController(app_manager.RyuApp):
                 out_port = self.topo.get_edge_data(dpid, path[i+1])['port']
             
             if out_port:
-                match = self._build_match(dp, src_mac, dst_mac, ip_pkt, tcp_pkt, udp_pkt)
-                self._add_flow(dp, priority, match, [dp.ofproto_parser.OFPActionOutput(out_port)], idle_timeout=60)
+                actions = [dp.ofproto_parser.OFPActionOutput(out_port)]
+                if is_routed and i == 0:
+                    match = self._build_match(dp, src_mac, self.GW_MAC, ip_pkt, tcp_pkt, udp_pkt)
+                    actions = [dp.ofproto_parser.OFPActionSetField(eth_src=self.GW_MAC), dp.ofproto_parser.OFPActionSetField(eth_dst=dst_mac), dp.ofproto_parser.OFPActionOutput(out_port)]
+                elif is_routed:
+                    match = self._build_match(dp, self.GW_MAC, dst_mac, ip_pkt, tcp_pkt, udp_pkt)
+                else:
+                    match = self._build_match(dp, src_mac, dst_mac, ip_pkt, tcp_pkt, udp_pkt)
+                
+                self._add_flow(dp, priority, match, actions, idle_timeout=60)
         pm.update_stats('flows_installed')
 
-    def _install_and_out(self, dp, msg, in_p, out_p, smac, dmac, ip, vid, prio, tcp_p=None, udp_p=None):
-        match = self._build_match(dp, smac, dmac, ip, tcp_p, udp_p)
-        self._add_flow(dp, prio, match, [dp.ofproto_parser.OFPActionOutput(out_p)], idle_timeout=60)
-        self._packet_out(dp, msg, in_p, [dp.ofproto_parser.OFPActionOutput(out_p)])
+    def _install_and_out(self, dp, msg, in_p, out_p, smac, dmac, ip, vid, prio, tcp_p=None, udp_p=None, is_routed=False):
+        if is_routed:
+            match = self._build_match(dp, smac, self.GW_MAC, ip, tcp_p, udp_p)
+            actions = [dp.ofproto_parser.OFPActionSetField(eth_src=self.GW_MAC), dp.ofproto_parser.OFPActionSetField(eth_dst=dmac), dp.ofproto_parser.OFPActionOutput(out_p)]
+        else:
+            match = self._build_match(dp, smac, dmac, ip, tcp_p, udp_p)
+            actions = [dp.ofproto_parser.OFPActionOutput(out_p)]
+        
+        self._add_flow(dp, prio, match, actions, idle_timeout=60)
+        self._packet_out(dp, msg, in_p, actions)
         pm.update_stats('flows_installed')
 
     def _build_match(self, dp, smac, dmac, ip, tcp_pkt=None, udp_pkt=None):
         parser = dp.ofproto_parser
         if ip:
             if tcp_pkt:
-                return parser.OFPMatch(eth_type=ether_types.ETH_TYPE_IP, eth_src=smac, eth_dst=dmac,
-                                        ipv4_src=ip.src, ipv4_dst=ip.dst, ip_proto=6, tcp_dst=tcp_pkt.dst_port)
+                return parser.OFPMatch(eth_type=ether_types.ETH_TYPE_IP, eth_src=smac, eth_dst=dmac, ipv4_src=ip.src, ipv4_dst=ip.dst, ip_proto=6, tcp_dst=tcp_pkt.dst_port)
             if udp_pkt:
-                return parser.OFPMatch(eth_type=ether_types.ETH_TYPE_IP, eth_src=smac, eth_dst=dmac,
-                                        ipv4_src=ip.src, ipv4_dst=ip.dst, ip_proto=17, udp_dst=udp_pkt.dst_port)
-            # For other IP protocols (e.g. ICMP), match on the specific protocol
-            return parser.OFPMatch(eth_type=ether_types.ETH_TYPE_IP, eth_src=smac, eth_dst=dmac,
-                                    ipv4_src=ip.src, ipv4_dst=ip.dst, ip_proto=ip.proto)
+                return parser.OFPMatch(eth_type=ether_types.ETH_TYPE_IP, eth_src=smac, eth_dst=dmac, ipv4_src=ip.src, ipv4_dst=ip.dst, ip_proto=17, udp_dst=udp_pkt.dst_port)
+            return parser.OFPMatch(eth_type=ether_types.ETH_TYPE_IP, eth_src=smac, eth_dst=dmac, ipv4_src=ip.src, ipv4_dst=ip.dst, ip_proto=ip.proto)
         return parser.OFPMatch(eth_src=smac, eth_dst=dmac)
 
     def _add_flow(self, dp, priority, match, actions, idle_timeout=0):

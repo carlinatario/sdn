@@ -4,16 +4,16 @@ from http.server import HTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 import policy_manager as pm
 
-# ═══════════════════════════════════════════════════════════════════════════════
+# ==============================================================================
 #  ADMIN WEB UI HTML (Enhanced with Alerts)
-# ═══════════════════════════════════════════════════════════════════════════════
+# ==============================================================================
 
 ADMIN_HTML = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>SDN Admin Panel — University Campus</title>
+<title>SDN Admin Panel - University Campus</title>
 <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&family=IBM+Plex+Sans:wght@300;400;600;700&display=swap" rel="stylesheet">
 <style>
 :root{
@@ -135,7 +135,7 @@ input[type=range]{flex:1;accent-color:var(--accent);cursor:pointer;}
 <body>
 
 <header>
-  <div class="logo"><div class="logo-icon">⬡</div>University SDN Admin</div>
+  <div class="logo"><div class="logo-icon">[*]</div>University SDN Admin</div>
   <div class="hstats">
     <div class="hstat"><div class="hstat-n" id="h-pktin">0</div><div class="hstat-l">Packets In</div></div>
     <div class="hstat"><div class="hstat-n s-red" id="h-pkdrop">0</div><div class="hstat-l">Dropped</div></div>
@@ -145,12 +145,12 @@ input[type=range]{flex:1;accent-color:var(--accent);cursor:pointer;}
 
 <div class="layout">
   <nav>
-    <button class="nav-btn active" onclick="showPage('dashboard')" id="nb-dashboard"><span class="nav-icon">◈</span> Dashboard</button>
-    <button class="nav-btn" onclick="showPage('firewall')" id="nb-firewall"><span class="nav-icon">⊕</span> Firewall</button>
-    <button class="nav-btn" onclick="showPage('acl')" id="nb-acl"><span class="nav-icon">⊞</span> ACL Policy</button>
-    <button class="nav-btn" onclick="showPage('qos')" id="nb-qos"><span class="nav-icon">≋</span> QoS</button>
+    <button class="nav-btn active" onclick="showPage('dashboard')" id="nb-dashboard"><span class="nav-icon">[o]</span> Dashboard</button>
+    <button class="nav-btn" onclick="showPage('firewall')" id="nb-firewall"><span class="nav-icon">[+]</span> Firewall</button>
+    <button class="nav-btn" onclick="showPage('acl')" id="nb-acl"><span class="nav-icon">[#]</span> ACL Policy</button>
+    <button class="nav-btn" onclick="showPage('qos')" id="nb-qos"><span class="nav-icon">[~]</span> QoS</button>
     <div class="nav-sep"></div>
-    <button class="nav-btn" onclick="showPage('log')" id="nb-log"><span class="nav-icon">≡</span> Event Log</button>
+    <button class="nav-btn" onclick="showPage('log')" id="nb-log"><span class="nav-icon">[=]</span> Event Log</button>
   </nav>
 
   <main>
@@ -286,10 +286,10 @@ function renderAclMatrix(){
   VLANS.forEach(sv=>{
     html += `<tr><td class="row-hdr">VLAN ${sv.id}<br><span style="font-size:.6rem">${sv.name}</span></td>`;
     VLANS.forEach(dv=>{
-      if(sv.id===dv.id) html += `<td class="cell-self">—</td>`;
+      if(sv.id===dv.id) html += `<td class="cell-self">-</td>`;
       else {
         const allowed = !!state.acl[sv.id+','+dv.id];
-        html += `<td class="${allowed?'cell-allow':'cell-block'}" onclick="toggleAcl(${sv.id},${dv.id})">${allowed?'✔':'✖'}</td>`;
+        html += `<td class="${allowed?'cell-allow':'cell-block'}" onclick="toggleAcl(${sv.id},${dv.id})">${allowed?'[OK]':'[X]'}</td>`;
       }
     });
     html += '</tr>';
@@ -307,7 +307,7 @@ function renderLog(){
   tb.innerHTML = state.log.length ? state.log.map(e=>{
     const cls = e.action==='ALERT'?'log-action-alert':(e.action==='DROP'?'log-action-drop':(e.action==='FWD'?'log-action-fwd':'log-action-allow'));
     const rowCls = e.action==='ALERT'?'row-alert':'';
-    return `<tr class="${rowCls}"><td class="mono" style="color:var(--muted)">${e.time}</td><td class="mono"><span class="${cls}">${e.action}</span></td><td class="mono">${e.src||'—'}</td><td class="mono">${e.dst||'—'}</td><td style="font-size:.76rem">${e.reason}</td><td class="mono">${e.vlan!=null?'V'+e.vlan:'—'}</td></tr>`;
+    return `<tr class="${rowCls}"><td class="mono" style="color:var(--muted)">${e.time}</td><td class="mono"><span class="${cls}">${e.action}</span></td><td class="mono">${e.src||'-'}</td><td class="mono">${e.dst||'-'}</td><td style="font-size:.76rem">${e.reason}</td><td class="mono">${e.vlan!=null?'V'+e.vlan:'-'}</td></tr>`;
   }).join('') : '<tr><td colspan="6" style="text-align:center;padding:20px">No events</td></tr>';
 }
 
@@ -334,9 +334,9 @@ poll(); setInterval(poll, 3000);
 </html>"""
 
 
-# ═══════════════════════════════════════════════════════════════════════════════
+# ==============================================================================
 #  HTTP API HANDLER
-# ═══════════════════════════════════════════════════════════════════════════════
+# ==============================================================================
 
 _controller_ref = None
 

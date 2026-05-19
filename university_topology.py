@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-University Campus SDN Topology — Mininet
+University Campus SDN Topology - Mininet
 Includes a built-in web topology viewer at http://127.0.0.1:9000
 Open that URL in your browser after running this file.
 
@@ -19,12 +19,12 @@ from mininet.link import TCLink
 from mininet.cli import CLI
 from mininet.log import setLogLevel, info
 
-# ── Link presets ───────────────────────────────────────────────────────────────
+# -- Link presets ---------------------------------------------------------------
 LAN_BW    = 100
 WAN_BW    = 10
 WAN_DELAY = "10ms"
 
-# ── Static topology data served to the browser ────────────────────────────────
+# -- Static topology data served to the browser --------------------------------
 TOPOLOGY_DATA = {
     "nodes": [
         # Campus A Core
@@ -118,7 +118,7 @@ TOPOLOGY_DATA = {
     ]
 }
 
-# ── Embedded HTML dashboard ────────────────────────────────────────────────────
+# -- Embedded HTML dashboard ----------------------------------------------------
 DASHBOARD_HTML = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -236,7 +236,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   </div>
   <div style="display:flex;gap:10px">
     <div class="pill"><div class="dot"></div>Network Active</div>
-    <div class="pill" style="color:var(--wan);border-color:rgba(255,107,53,.28);background:rgba(255,107,53,.06)">⇄ Dual WAN</div>
+    <div class="pill" style="color:var(--wan);border-color:rgba(255,107,53,.28);background:rgba(255,107,53,.06)"><-> Dual WAN</div>
   </div>
 </header>
 
@@ -289,8 +289,8 @@ function px(v,max){return v/100*max;}
 
 function draw(d){
   // Campus zones
-  [{x:1,y:1,w:63,h:96,c:'rgba(0,100,200,.04)',lbl:'CAMPUS A — Main Campus'},
-   {x:64,y:1,w:35,h:96,c:'rgba(0,60,120,.06)',lbl:'CAMPUS B — City Campus'}
+  [{x:1,y:1,w:63,h:96,c:'rgba(0,100,200,.04)',lbl:'CAMPUS A - Main Campus'},
+   {x:64,y:1,w:35,h:96,c:'rgba(0,60,120,.06)',lbl:'CAMPUS B - City Campus'}
   ].forEach(z=>{
     el('rect',{x:px(z.x,W),y:px(z.y,H),width:px(z.w,W),height:px(z.h,H),
       rx:8,fill:z.c,stroke:'rgba(0,150,255,.11)','stroke-width':1});
@@ -352,7 +352,7 @@ function draw(d){
     const div=document.createElement('div');
     div.className='vi';
     div.innerHTML=`<div class="vd" style="background:${v.color}"></div>
-      <div><div class="vn">VLAN ${v.id} — ${v.name}</div>
+      <div><div class="vn">VLAN ${v.id} - ${v.name}</div>
            <div class="vs">${v.subnet}</div></div>`;
     vl.appendChild(div);
   });
@@ -387,7 +387,7 @@ function row(k,v){return`<div class="tt-r"><span class="tt-k">${k}</span><span c
 </html>"""
 
 
-# ── HTTP server ────────────────────────────────────────────────────────────────
+# -- HTTP server ----------------------------------------------------------------
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass  # silence HTTP logs in terminal
@@ -412,12 +412,14 @@ def start_web_server(port=9000):
     threading.Thread(target=srv.serve_forever, daemon=True).start()
 
 
-# ═══════════════════════════════════════════════════════════════════════════════
+# ==============================================================================
 #  MININET TOPOLOGY
-# ═══════════════════════════════════════════════════════════════════════════════
+# ==============================================================================
 
 def add_host(net, name, ip):
-    return net.addHost(name, ip=ip)
+    vlan_id = ip.split('.')[2]
+    gw = f"10.0.{vlan_id}.1"
+    return net.addHost(name, ip=ip, defaultRoute=f"via {gw}")
 
 
 def build():
@@ -526,7 +528,7 @@ def build():
 
     info("\n")
     info("=" * 60 + "\n")
-    info("  UNIVERSITY CAMPUS SDN — NETWORK STARTED\n")
+    info("  UNIVERSITY CAMPUS SDN - NETWORK STARTED\n")
     info("=" * 60 + "\n")
     info("\n")
     info("  >>> OPEN IN BROWSER: http://127.0.0.1:9000 <<<\n")
